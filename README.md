@@ -6,6 +6,8 @@
 
 This is a small, runnable model of how [CustodyIQ](https://custodyiq.net) releases software under authority. It is not CustodyIQ's release pipeline and contains none of its code. It is published so anyone can run it, check it, and use the pattern in their own systems.
 
+The release gates themselves, as GitHub Actions workflows you can adopt: [release-gate-pipeline](https://github.com/CustodyIQ-LLC/release-gate-pipeline).
+
 ## The nine boxes, each a check in code
 
 | Box | What it means here | Shown by |

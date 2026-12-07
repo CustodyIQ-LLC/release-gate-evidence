@@ -66,6 +66,42 @@ def outcome(conn, name, result, order_id="R1"):
     }
 
 
+def guarded(fn, *args):
+    """Run a release; a database error that escapes it becomes the case's result instead of ending the suite."""
+    try:
+        return fn(*args)
+    except sqlite3.DatabaseError as exc:
+        return {"decision": "RAISED", "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def counted(conn, name, result, order_id="R1"):
+    """Like outcome(), with the reports and receipts counted and any transaction left open shown."""
+    def count(table):
+        return conn.execute(f"SELECT COUNT(*) FROM {table} WHERE order_id = ?", (order_id,)).fetchone()[0]
+    return {
+        "case": name,
+        "decision": result["decision"],
+        "box": result.get("box"),
+        "reason": result.get("reason"),
+        "ledger": h.ledger(conn, order_id),
+        "live_after": h._live(conn),
+        "reports": count("reports"),
+        "receipts": count("receipts"),
+        "lessons": h.lessons(conn),
+        "receipt": result.get("receipt"),
+        "open_transaction": conn.in_transaction,
+    }
+
+
+def edit_prediction(conn, prediction, order_id="R1"):
+    """Someone edits the filed prediction after the approval."""
+    conn.execute("UPDATE predictions SET body = ? WHERE order_id = ?", (h.canonical(prediction), order_id))
+
+
+MISAPPLY = ("CREATE TRIGGER live_misapplies AFTER UPDATE ON live WHEN NEW.k = 'version' AND NEW.v = 'v2' "
+            "BEGIN UPDATE live SET v = 'v2-partial' WHERE k = 'version'; END")
+
+
 def run_cases(tmp):
     out = []
 
@@ -142,6 +178,79 @@ def run_cases(tmp):
             refused.append(f"{table}: {exc}")
     out.append({"case": "9 ledger and lessons cannot be rewritten", "refused": refused,
                 "ledger": h.ledger(conn, "R1"), "lessons": h.lessons(conn)})
+    conn.close()
+
+    # 10. HUMAN AUTHORITY: the resulting live state was edited after approval.
+    conn = system(tmp, "c10")
+    prepare(conn, base_order())
+    edited = base_order()
+    edited["sets_live"]["version"] = "v2-unreviewed"
+    h.change_order(conn, edited)
+    out.append(counted(conn, "10 resulting live state changed after approval", guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 11. HUMAN AUTHORITY: the live system drifted by hand, and the expected live state was edited to match it.
+    conn = system(tmp, "c11")
+    prepare(conn, base_order())
+    conn.execute("UPDATE live SET v = 'v1-hotfix' WHERE k = 'version'")
+    edited = base_order()
+    edited["expects_live"]["version"] = "v1-hotfix"
+    h.change_order(conn, edited)
+    out.append(counted(conn, "11 expected live state changed after approval to match a drift",
+                       guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 12. HUMAN AUTHORITY: the live system applies something else, and the prediction was edited to match it.
+    conn = system(tmp, "c12")
+    prepare(conn, base_order())
+    conn.execute(MISAPPLY)
+    edit_prediction(conn, {"test": PREDICTION["test"], "live_after": {"schema_head": "0011", "version": "v2-partial"}})
+    out.append(counted(conn, "12 prediction changed after approval to match a misapplied state",
+                       guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 13. PREDICT, THEN VERIFY: the predicted test result was edited after approval (it fails the test check first).
+    conn = system(tmp, "c13")
+    prepare(conn, base_order())
+    edit_prediction(conn, {"test": {"passed": 2, "failed": 1}, "live_after": PREDICTION["live_after"]})
+    out.append(counted(conn, "13 predicted test result changed after approval", guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 14. HUMAN AUTHORITY: a field was added to the order after approval.
+    conn = system(tmp, "c14")
+    prepare(conn, base_order())
+    edited = base_order()
+    edited["note"] = "added after approval"
+    h.change_order(conn, edited)
+    out.append(counted(conn, "14 field added to the order after approval", guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 15. RECEIPTS: the receipt cannot be stored. 16: the same release is started again.
+    conn = system(tmp, "c15")
+    prepare(conn, base_order())
+    conn.execute("CREATE TRIGGER receipts_unavailable BEFORE INSERT ON receipts "
+                 "BEGIN SELECT RAISE(ABORT, 'receipt store unavailable'); END")
+    out.append(counted(conn, "15 receipt cannot be stored", guarded(h.release, conn, "R1", DAY)))
+    out.append(counted(conn, "16 release started again after the receipt failure", guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 17. RECEIPTS: the live system applies something else; the read-back differs from the prediction.
+    conn = system(tmp, "c17")
+    prepare(conn, base_order())
+    conn.execute(MISAPPLY)
+    out.append(counted(conn, "17 live state read back differs from the prediction", guarded(h.release, conn, "R1", DAY)))
+    conn.close()
+
+    # 18. ORDERS: a stop whose lesson cannot be written leaves no report without its lesson.
+    conn = system(tmp, "c18")
+    prepare(conn, base_order())
+    edited = base_order()
+    edited["plan"][1]["target"] = "app_v2_unreviewed"
+    h.change_order(conn, edited)
+    conn.execute("CREATE TRIGGER lessons_unavailable BEFORE INSERT ON lessons "
+                 "BEGIN SELECT RAISE(ABORT, 'lesson store unavailable'); END")
+    out.append(counted(conn, "18 stop report and lesson: the lesson cannot be written",
+                       guarded(h.release, conn, "R1", DAY)))
     conn.close()
 
     return out

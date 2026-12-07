@@ -19,7 +19,7 @@ CREATE TABLE lessons     (seq INTEGER PRIMARY KEY, day TEXT NOT NULL, line TEXT 
 CREATE TABLE orders      (order_id TEXT PRIMARY KEY, body BLOB NOT NULL, seq INTEGER NOT NULL);
 CREATE TABLE predictions (order_id TEXT PRIMARY KEY, body BLOB NOT NULL, seq INTEGER NOT NULL);
 CREATE TABLE runs        (order_id TEXT PRIMARY KEY, started_by TEXT NOT NULL, seq INTEGER NOT NULL);
-CREATE TABLE approvals   (order_id TEXT PRIMARY KEY, manifest TEXT NOT NULL, approver TEXT NOT NULL);
+CREATE TABLE approvals   (order_id TEXT PRIMARY KEY, manifest TEXT NOT NULL, approver TEXT NOT NULL, prediction TEXT);
 CREATE TABLE live        (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE ledger      (seq INTEGER PRIMARY KEY, order_id TEXT NOT NULL, effect TEXT NOT NULL, manifest TEXT NOT NULL);
 CREATE TABLE receipts    (order_id TEXT PRIMARY KEY, body BLOB NOT NULL);
@@ -118,8 +118,9 @@ def start_run(conn, order_id, started_by):
 # ---- TOOLS: build and test --------------------------------------------------
 
 def build(order):
-    """The manifest fingerprint is fixed at build, from the exact plan bytes."""
-    return sha256(canonical(order["plan"]))
+    """The manifest fingerprint is fixed at build, from the exact bytes of the whole order: the plan, the live state
+    it expects and the live state it sets, and any field added later. A change to any of them is a new manifest."""
+    return sha256(canonical(order))
 
 
 def test(order):
@@ -131,10 +132,12 @@ def test(order):
 # ---- HUMAN AUTHORITY ----------------------------------------------------------
 
 def approve(conn, order_id, approver, manifest):
-    """The approval names the exact manifest it approves, and who approved it."""
+    """The approval names the exact manifest it approves, and who approved it. It also binds the prediction on file
+    when it is given: the result the approver was told to expect is part of what was approved."""
+    body = _one(conn, "SELECT body FROM predictions WHERE order_id = ?", (order_id,))
     conn.execute(
-        "INSERT INTO approvals (order_id, manifest, approver) VALUES (?, ?, ?)",
-        (order_id, manifest, approver),
+        "INSERT INTO approvals (order_id, manifest, approver, prediction) VALUES (?, ?, ?, ?)",
+        (order_id, manifest, approver, None if body is None else sha256(bytes(body))),
     )
 
 
@@ -145,12 +148,23 @@ def _live(conn):
 
 
 def _stop(conn, order_id, box, reason, day):
-    conn.execute("ROLLBACK")
-    conn.execute(
-        "INSERT INTO reports (seq, order_id, box, reason) VALUES (?, ?, ?, ?)",
-        (_tick(conn), order_id, box, reason),
-    )
-    add_lesson(conn, day, f"{order_id} stopped at {box}: {reason}")
+    """Roll the release back, then file the report and the lesson together, in a second transaction of their own:
+    both are written or neither is. If they cannot be written, the error is raised, not hidden: a stop that left no
+    record must not look like one that did. Either way the release itself has written nothing."""
+    if conn.in_transaction:
+        conn.execute("ROLLBACK")
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            "INSERT INTO reports (seq, order_id, box, reason) VALUES (?, ?, ?, ?)",
+            (_tick(conn), order_id, box, reason),
+        )
+        add_lesson(conn, day, f"{order_id} stopped at {box}: {reason}")
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
     return {"decision": "STOPPED", "box": box, "reason": reason}
 
 
@@ -169,7 +183,8 @@ def release(conn, order_id, day):
     run_seq = _one(conn, "SELECT seq FROM runs WHERE order_id = ?", (order_id,))
     if pred_seq is None or run_seq is None or pred_seq > run_seq:
         return _stop(conn, order_id, "PREDICT, THEN VERIFY", "no prediction filed before the run", day)
-    prediction = json.loads(bytes(_one(conn, "SELECT body FROM predictions WHERE order_id = ?", (order_id,))))
+    prediction_body = bytes(_one(conn, "SELECT body FROM predictions WHERE order_id = ?", (order_id,)))
+    prediction = json.loads(prediction_body)
 
     # TOOLS: build and test.
     manifest = build(order)
@@ -182,12 +197,12 @@ def release(conn, order_id, day):
     if live != order["expects_live"]:
         return _stop(conn, order_id, "GATES", f"live system {_j(live)} does not match the record {_j(order['expects_live'])}", day)
 
-    # HUMAN AUTHORITY: a named person approved this exact manifest, and did not start the run.
-    appr = conn.execute("SELECT manifest, approver FROM approvals WHERE order_id = ?", (order_id,)).fetchone()
+    # HUMAN AUTHORITY: a named person approved this exact manifest and this exact prediction, and did not start the run.
+    appr = conn.execute("SELECT manifest, approver, prediction FROM approvals WHERE order_id = ?", (order_id,)).fetchone()
     if appr is None:
         return _stop(conn, order_id, "HUMAN AUTHORITY", "no approval", day)
-    if appr[0] != manifest:
-        return _stop(conn, order_id, "HUMAN AUTHORITY", "plan changed after approval", day)
+    if appr[0] != manifest or appr[2] != sha256(prediction_body):
+        return _stop(conn, order_id, "HUMAN AUTHORITY", "order or prediction changed after approval", day)
     started_by = _one(conn, "SELECT started_by FROM runs WHERE order_id = ?", (order_id,))
     if appr[1] == started_by:
         return _stop(conn, order_id, "HUMAN AUTHORITY", "the approver started the run", day)
@@ -200,12 +215,20 @@ def release(conn, order_id, day):
         )
     for k, v in order["sets_live"].items():
         conn.execute("UPDATE live SET v = ? WHERE k = ?", (v, k))
-    conn.execute("COMMIT")
 
-    # RECEIPTS: read back from the live system, compared with the prediction, filed as evidence.
+    # RECEIPTS: read back from the live system inside the same transaction and compared with the prediction. A
+    # different read-back is not a release: it stops, and the effects roll back. The receipt is stored in the same
+    # transaction too: if it cannot be stored, nothing is committed, and the stop is filed against the receipt.
     after = _live(conn)
-    receipt = {"live_after": after, "matches_prediction": after == prediction["live_after"]}
-    conn.execute("INSERT INTO receipts (order_id, body) VALUES (?, ?)", (order_id, canonical(receipt)))
+    if after != prediction["live_after"]:
+        return _stop(conn, order_id, "RECEIPTS",
+                     f"live system read back {_j(after)} does not match the prediction {_j(prediction['live_after'])}", day)
+    receipt = {"live_after": after, "matches_prediction": True}
+    try:
+        conn.execute("INSERT INTO receipts (order_id, body) VALUES (?, ?)", (order_id, canonical(receipt)))
+    except sqlite3.DatabaseError as exc:
+        return _stop(conn, order_id, "RECEIPTS", f"receipt could not be stored: {exc}", day)
+    conn.execute("COMMIT")
     return {"decision": "RELEASED", "receipt": receipt}
 
 
